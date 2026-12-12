@@ -31,6 +31,19 @@
 // per-pixel term keeps sharp edges in place. Set BLUR to 1 with the B key
 // for a strict per-pixel match.
 //
+// Speed: a candidate is tested by changing the current simulation in place
+// and undoing the change if it is rejected. Only cells that can differ are
+// recomputed: each climber knows which rule entries are used in which rows,
+// so a mutated rule entry forces a full recompute only of the rows that use
+// it, and elsewhere just the neighbors of changed cells are recomputed (a
+// mutation of an unused entry costs almost nothing). The score is kept as
+// exact integer statistics that are updated per changed cell. When a
+// mutation turns out to change a large part of the picture (common: CA
+// rules are chaotic), the candidate is finished in a second buffer and
+// scored from scratch instead, which is cheaper than many small updates and
+// needs no undo. The climbers keep searching while the window is drawn. Set VERIFY to true to check
+// every fast evaluation against a full recomputation (slow, for debugging).
+//
 // Target: data/target.png (or .jpg) if present, otherwise a generated
 // test picture. Press O to pick any image file.
 //
@@ -38,15 +51,15 @@
 //   O      Open a target image
 //   R      Restart with new random rules and starting rows
 //   SPACE  Pause / resume the search
-//   +  -   More / fewer states (2..10), keeps as much of the rules as fits
+//   +  -   More / fewer states (2..MAX_STATES), keeps as much of the rules as fits
 //   [  ]   Narrower / wider working resolution (restarts)
 //   B      Cycle blur block size (1, 2, 3, 4, 6, 8)
-//   X      Cycle side overhang (0, 5, 10, 20, 40 cells on each side)
-//   Y      Cycle top overhang (0, 10, 20, 40, 80 generations)
+//   X      Cycle side overhang (SIDE_PADS cells on each side)
+//   Y      Cycle top overhang (TOP_PADS generations)
 //   L      Starting row: evolved (random at first) / fixed single cell.
 //          With single cell on, the row is all state 0 with one state-1
 //          cell in the middle, and only the rule is mutated.
-//   K     Kick all climbers (the best found is kept)
+//   K      Kick all climbers (the best found is kept)
 //   A      Annealing on / off (sometimes accepts worse candidates)
 //   V      Large view: fitted colors / blurred (what the score sees) / raw states
 //          (all of them are always shown small on the left, next to the target)
@@ -98,27 +111,48 @@ long lastBestEval = 0;     // totalEvals() when the overall best last improved
 // Climber threads: one per core, leaving one free for drawing
 int nClimbers = constrain(Runtime.getRuntime().availableProcessors() - 1, 1, 12);
 
+// Debug: check every fast (incremental) evaluation against a full one
+boolean VERIFY = false;
+
+// Most rule entries one mutation can change (3 + 4 * MAX_BOOST), with room
+final int RULE_LOG = 8 + 4 * MAX_BOOST;
+
+// Largest row-usage index per climber, in longs (8 bytes each). Above this
+// (very many states) every row using a mutated entry is assumed to change.
+final long ROW_INDEX_MAX_WORDS = 2000000;
+
 // ---------------- target ----------------
 
 PImage source;             // full-size target picture
 PImage targetImg;          // resized to W x H
 int W, H;                  // working size (cells x generations)
 int[] tr, tg, tb;          // target channels, one entry per pixel
+long[] tPack;              // per pixel: 1 | r << 16 | g << 32 | b << 48, for one-add sums
 double pixTT;              // sum of r^2 + g^2 + b^2 over the target pixels
 volatile String pendingPath = null;  // set by the file dialog thread
+
+// Grid cell -> scored pixel index (y * W + x), or -1 in the overhang
+int[] scoreIndex;
 
 // Blocks for the blurred comparison
 int blur;
 int bw, bh, nBlocks;
 int[] blockOf;             // block index of each pixel
 int[] bN;                  // pixels per block
-double[] bTr, bTg, bTb;    // mean target color per block
+long[] bTs;                // per block: summed target r, g, b
 double blockTT;            // sum over blocks of n * |mean|^2
+// Blocks of equal pixel count form a class (interior, right edge, bottom
+// edge, corner), so the statistics can stay integers per class
+int nClasses;
+int[] blockClass;
+double[] classInvN;        // 1 / pixels per block, per class
 
 // ---------------- search ----------------
 
 Climber[] climbers;
 java.util.concurrent.ExecutorService pool;
+java.util.ArrayList<java.util.concurrent.Future> running =
+  new java.util.ArrayList<java.util.concurrent.Future>();
 
 int[] bestRule, bestStart; // best found by any climber
 double bestErr;
@@ -176,6 +210,10 @@ void setup() {
 
 void draw() {
 
+  // Collect the search batch started last frame. Everything below that
+  // changes settings or reads climber genomes runs while no batch runs.
+  waitForSearch();
+
   // An image picked in the file dialog is applied here, on the draw thread
   if (pendingPath != null) {
     String path = pendingPath;
@@ -190,7 +228,6 @@ void draw() {
   }
 
   if (!paused) {
-    search();
     collectBest();
     updateBoost();
     if (frameCount % migrateEvery == 0) migrate();
@@ -213,6 +250,9 @@ void draw() {
     evalsAtMark = e;
     markMs = now;
   }
+
+  // Start the next batch; it runs while this frame is drawn
+  if (!paused) launchSearch();
 
   background(25);
   fill(220);
@@ -240,35 +280,35 @@ void draw() {
 
 // ================= search =================
 
-// Run every climber in parallel for budgetMs, then wait for all of them.
-// Settings only change between frames, so the climbers can read the
-// target and settings without locking.
-void search() {
+// Start every climber for budgetMs in the background. Settings only change
+// between batches (draw and keyPressed wait for the batch first), so the
+// climbers can read the target and settings without locking.
+void launchSearch() {
 
   final long deadline = System.nanoTime() + budgetMs * 1000000L;
 
-  java.util.List<java.util.concurrent.Callable<Object>> tasks =
-    new java.util.ArrayList<java.util.concurrent.Callable<Object>>();
-
   for (final Climber c : climbers) {
-    tasks.add(java.util.concurrent.Executors.callable(new Runnable() {
+    running.add(pool.submit(new Runnable() {
       public void run() {
         c.runUntil(deadline);
       }
     }));
   }
+}
 
-  try {
-    for (java.util.concurrent.Future<Object> f : pool.invokeAll(tasks)) {
-      try {
-        f.get();
-      } catch (java.util.concurrent.ExecutionException ex) {
-        ex.getCause().printStackTrace();
-      }
+// Wait until the running batch (if any) has finished
+void waitForSearch() {
+
+  for (java.util.concurrent.Future f : running) {
+    try {
+      f.get();
+    } catch (java.util.concurrent.ExecutionException ex) {
+      ex.getCause().printStackTrace();
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
     }
-  } catch (InterruptedException ex) {
-    Thread.currentThread().interrupt();
   }
+  running.clear();
 }
 
 // Copy the best climber's best into the global best
@@ -315,104 +355,49 @@ long totalEvals() {
 
 // ================= simulation and fitness =================
 
-// Scratch buffers and scoring. Each climber has its own, so they can
-// run in parallel.
-class Evaluator {
+// Score statistics of the scored area of one grid. They are exact
+// integers, so they can be updated cell by cell (applyChange) and undone
+// without any rounding drift.
+class Stats {
 
-  int[] grid;              // space-time diagram, simW x simH (overhang included)
-  int[] bCnt;             // per block, per state: pixel count
-  long[] cnt = new long[MAX_STATES];
-  long[] sR = new long[MAX_STATES];
-  long[] sG = new long[MAX_STATES];
-  long[] sB = new long[MAX_STATES];
-  double[] G = new double[MAX_STATES * MAX_STATES];  // normal equations
-  double[] Rm = new double[MAX_STATES * 3];
-  double[] X = new double[MAX_STATES * 3];           // fitted palette (r,g,b per state)
-  double[] L = new double[MAX_STATES * MAX_STATES];  // Cholesky factor
-  int[] present = new int[MAX_STATES];
-  double lastPixErr, lastBlockErr;
+  int S = -1;              // number of states the buffers are sized for
+  long[] cnt, sR, sG, sB;  // per state: pixel count and summed target color
+  int[] bCnt;              // per block, per state: pixel count
+  long[] Gi;               // per class, S x S: sum over its blocks of cnt_bk * cnt_bj
+  long[] Ri;               // per class, S x 3: sum over its blocks of cnt_bk * block target sum
+  int[] present;
+  long[] acc;              // per state: packed count / r / g / b of a run of pixels
 
-  // Row 0 = start, then simH-1 generations, simW wide, with wrap-around
-  // edges (same rolling neighborhood loop as step() in sketch_1dCa)
-  void simulate(int[] rule, int[] start) {
+  void ensure() {
 
-    int n = states;
-    int s2 = n * n;
-    int[] g = grid;
-    int sw = simW;
-
-    System.arraycopy(start, 0, g, 0, sw);
-
-    for (int y = 1; y < simH; y++) {
-
-      int prev = (y - 1) * sw;
-      int cur = y * sw;
-
-      int left = g[prev + sw - 1];
-      int center = g[prev];
-
-      for (int i = 0; i < sw; i++) {
-        int right = g[prev + (i + 1 < sw ? i + 1 : 0)];
-        g[cur + i] = rule[left * s2 + center * n + right];
-        left = center;
-        center = right;
-      }
+    if (S != states || bCnt.length != nBlocks * states || Gi.length != nClasses * states * states) {
+      S = states;
+      cnt = new long[S];
+      sR = new long[S];
+      sG = new long[S];
+      sB = new long[S];
+      bCnt = new int[nBlocks * S];
+      Gi = new long[nClasses * S * S];
+      Ri = new long[nClasses * S * 3];
+      present = new int[S];
+      acc = new long[S];
     }
   }
 
-  // Simulate and score. Lower is better. Also leaves the fitted palette in X.
-  // Only the W x H area inside the overhang is scored.
-  //
-  // Per-pixel term: each state drawn in the mean target color of its pixels
-  // (the best palette for a pixel match):  sum|t|^2 - sum_k |S_k|^2 / n_k
-  //
-  // Blurred term: per block, the CA's color is sum_k f_k * c_k where f_k is
-  // the fraction of the block in state k. The palette c minimizing the
-  // block error is the least-squares solution of G c = R with
-  //   G[k][j] = sum_b cnt_bk * cnt_bj / n_b,   R[k] = sum_b cnt_bk * T_b
-  // and then the error is  sum_b n_b |T_b|^2 - R . c
-  double evaluate(int[] rule, int[] start) {
+  // From scratch, for grid g
+  void rebuild(int[] g) {
 
-    if (grid == null || grid.length != simW * simH) grid = new int[simW * simH];
-    if (bCnt == null || bCnt.length != nBlocks * MAX_STATES) bCnt = new int[nBlocks * MAX_STATES];
+    ensure();
 
-    simulate(rule, start);
+    int S = this.S;
+    int SS = S * S, S3 = S * 3;
 
-    int S = states;
-    int[] g = grid;
+    java.util.Arrays.fill(Gi, 0);
+    java.util.Arrays.fill(Ri, 0);
 
-    for (int k = 0; k < S; k++) {
-      cnt[k] = 0; sR[k] = 0; sG[k] = 0; sB[k] = 0;
-    }
-    java.util.Arrays.fill(bCnt, 0, nBlocks * S, 0);
+    countPixels(g);
 
-    for (int y = 0; y < H; y++) {
-      int gRow = (padTop + y) * simW + padSide;  // scored row in the grid
-      int tRow = y * W;                          // same row in the target
-      for (int x = 0; x < W; x++) {
-        int k = g[gRow + x];
-        int p = tRow + x;
-        cnt[k]++;
-        sR[k] += tr[p];
-        sG[k] += tg[p];
-        sB[k] += tb[p];
-        bCnt[blockOf[p] * S + k]++;
-      }
-    }
-
-    // Per-pixel term
-    double pe = pixTT;
-    for (int k = 0; k < S; k++) {
-      if (cnt[k] > 0) {
-        double r = sR[k], gg = sG[k], b = sB[k];
-        pe -= (r * r + gg * gg + b * b) / cnt[k];
-      }
-    }
-    lastPixErr = Math.max(pe, 0);
-
-    // Blurred term: build normal equations, touching only states present
-    java.util.Arrays.fill(G, 0, S * S, 0);
-    java.util.Arrays.fill(Rm, 0, S * 3, 0);
+    // Block statistics from the block counts
 
     for (int b = 0; b < nBlocks; b++) {
 
@@ -422,35 +407,248 @@ class Evaluator {
         if (bCnt[base + k] > 0) present[np++] = k;
       }
 
-      double inv = 1.0 / bN[b];
-      double r = bTr[b], gg = bTg[b], bb = bTb[b];
+      int gBase = blockClass[b] * SS;
+      int rBase = blockClass[b] * S3;
+      long br = bTs[b * 3], bg = bTs[b * 3 + 1], bb = bTs[b * 3 + 2];
 
       for (int a = 0; a < np; a++) {
         int k = present[a];
-        double ck = bCnt[base + k];
-        Rm[k * 3] += ck * r;
-        Rm[k * 3 + 1] += ck * gg;
-        Rm[k * 3 + 2] += ck * bb;
-        double cki = ck * inv;
+        long ck = bCnt[base + k];
+        Ri[rBase + k * 3] += ck * br;
+        Ri[rBase + k * 3 + 1] += ck * bg;
+        Ri[rBase + k * 3 + 2] += ck * bb;
         for (int c = a; c < np; c++) {
           int j = present[c];
-          G[k * S + j] += cki * bCnt[base + j];
+          long v = ck * bCnt[base + j];
+          Gi[gBase + k * S + j] += v;
+          if (j != k) Gi[gBase + j * S + k] += v;
         }
       }
     }
+  }
 
-    // Mirror the upper triangle, add a tiny ridge so unused states solve to 0
-    for (int k = 0; k < S; k++) {
-      for (int j = 0; j < k; j++) {
-        G[k * S + j] = G[j * S + k];
+  // Add a packed count / r / g / b sum to state k
+  void flush(int k, long v) {
+    if (v == 0) return;
+    cnt[k] += v & 0xFFFF;
+    sR[k] += (v >>> 16) & 0xFFFF;
+    sG[k] += (v >>> 32) & 0xFFFF;
+    sB[k] += v >>> 48;
+  }
+
+  // Pixel counts, color sums and block counts of the scored area. Per
+  // state, the count and color sums are packed into one long (16 bits
+  // each) so each pixel needs one add instead of four.
+  void countPixels(int[] g) {
+
+    int S = this.S;
+    long[] acc = this.acc;
+    long[] pack = tPack;
+    int w = W, h = H, bl = blur, bwl = bw, sw = simW, pt = padTop, ps = padSide;
+
+    java.util.Arrays.fill(cnt, 0);
+    java.util.Arrays.fill(sR, 0);
+    java.util.Arrays.fill(sG, 0);
+    java.util.Arrays.fill(sB, 0);
+    java.util.Arrays.fill(bCnt, 0);
+    java.util.Arrays.fill(acc, 0);
+
+    int run = 0;
+    for (int y = 0; y < h; y++) {
+
+      int gRow = (pt + y) * sw + ps;
+      int tRow = y * w;
+      int bRow = (y / bl) * bwl;
+
+      for (int x = 0, bx = 0; x < w; bx++) {
+        int base = (bRow + bx) * S;
+        int xEnd = Math.min(x + bl, w);
+        for (; x < xEnd; x++) {
+          int k = g[gRow + x];
+          acc[k] += pack[tRow + x];
+          bCnt[base + k]++;
+        }
       }
-      G[k * S + k] += 1e-3;
+
+      run += w;
+      if (run + w > 256 || y == h - 1) {
+        for (int k = 0; k < S; k++) {
+          flush(k, acc[k]);
+          acc[k] = 0;
+        }
+        run = 0;
+      }
+    }
+  }
+
+  // Grid cell q changes from state 'from' to state 'to': update the
+  // statistics. Returns false (and does nothing) for overhang cells.
+  boolean applyChange(int q, int from, int to) {
+
+    int p = scoreIndex[q];
+    if (p < 0) return false;
+
+    int S = this.S;
+
+    int r = tr[p], gg = tg[p], bl = tb[p];
+    cnt[from]--;
+    cnt[to]++;
+    sR[from] -= r;
+    sR[to] += r;
+    sG[from] -= gg;
+    sG[to] += gg;
+    sB[from] -= bl;
+    sB[to] += bl;
+
+    // Block counts c change by -1 at 'from' and +1 at 'to'; the products
+    // c_k * c_j in Gi change only in row/column 'from' and 'to'
+    int b = blockOf[p];
+    int base = b * S;
+    int gBase = blockClass[b] * S * S;
+    long co = bCnt[base + from];
+    long cq = bCnt[base + to];
+
+    for (int j = 0; j < S; j++) {
+      if (j == from || j == to) continue;
+      long cj = bCnt[base + j];
+      if (cj == 0) continue;
+      Gi[gBase + from * S + j] -= cj;
+      Gi[gBase + j * S + from] -= cj;
+      Gi[gBase + to * S + j] += cj;
+      Gi[gBase + j * S + to] += cj;
+    }
+    Gi[gBase + from * S + from] += 1 - 2 * co;
+    Gi[gBase + to * S + to] += 2 * cq + 1;
+    long d = co - cq - 1;
+    Gi[gBase + from * S + to] += d;
+    Gi[gBase + to * S + from] += d;
+
+    bCnt[base + from]--;
+    bCnt[base + to]++;
+
+    int rBase = blockClass[b] * S * 3;
+    long br = bTs[b * 3], bg = bTs[b * 3 + 1], bb = bTs[b * 3 + 2];
+    Ri[rBase + from * 3] -= br;
+    Ri[rBase + from * 3 + 1] -= bg;
+    Ri[rBase + from * 3 + 2] -= bb;
+    Ri[rBase + to * 3] += br;
+    Ri[rBase + to * 3 + 1] += bg;
+    Ri[rBase + to * 3 + 2] += bb;
+
+    return true;
+  }
+}
+
+// A simulation buffer, its statistics, and the scoring.
+class Evaluator {
+
+  int[] grid;              // space-time diagram, simW x simH (overhang included)
+  Stats st = new Stats();  // statistics of grid
+
+  // Scratch for the palette fit
+  int PS = -1;             // number of states the scratch is sized for
+  double[] G, Rm, X, L;    // X = fitted palette (r,g,b per state)
+  double lastPixErr, lastBlockErr;
+
+  void ensureBuffers() {
+
+    if (grid == null || grid.length != simW * simH) grid = new int[simW * simH];
+    st.ensure();
+
+    if (PS != states) {
+      PS = states;
+      G = new double[PS * PS];
+      L = new double[PS * PS];
+      Rm = new double[PS * 3];
+      X = new double[PS * 3];
+    }
+  }
+
+  // Simulate from scratch, rebuild the statistics and score
+  double fullEvaluate(int[] rule, int[] start) {
+    ensureBuffers();
+    simulateFull(rule, start);
+    st.rebuild(grid);
+    return errorFromStats(st);
+  }
+
+  // Row 0 = start, then simH-1 generations, simW wide, with wrap-around
+  // edges (same rolling neighborhood loop as step() in sketch_1dCa)
+  void simulateFull(int[] rule, int[] start) {
+    System.arraycopy(start, 0, grid, 0, simW);
+    simulateRows(grid, rule, 1);
+  }
+
+  // Compute rows fromRow..simH-1 of g from the rows above
+  void simulateRows(int[] g, int[] rule, int fromRow) {
+
+    int n = states;
+    int s2 = n * n;
+    int sw = simW;
+
+    for (int y = fromRow; y < simH; y++) {
+
+      int prev = (y - 1) * sw;
+      int cur = y * sw;
+
+      int left = g[prev + sw - 1];
+      int center = g[prev];
+
+      // Last cell (wraps to column 0) handled after the loop
+      for (int i = 0; i < sw - 1; i++) {
+        int right = g[prev + i + 1];
+        g[cur + i] = rule[left * s2 + center * n + right];
+        left = center;
+        center = right;
+      }
+      g[cur + sw - 1] = rule[left * s2 + center * n + g[prev]];
+    }
+  }
+
+  // Score from statistics s. Lower is better. Also leaves the fitted
+  // palette in X.
+  //
+  // Per-pixel term: each state drawn in the mean target color of its pixels
+  // (the best palette for a pixel match):  sum|t|^2 - sum_k |S_k|^2 / n_k
+  //
+  // Blurred term: per block, the CA's color is sum_k f_k * c_k where f_k is
+  // the fraction of the block in state k. The palette c minimizing the
+  // block error is the least-squares solution of G c = R with
+  //   G[k][j] = sum_b cnt_bk * cnt_bj / n_b,   R[k] = sum_b cnt_bk * T_b
+  // and then the error is  sum_b n_b |T_b|^2 - R . c
+  double errorFromStats(Stats s) {
+
+    int S = s.S;
+    int SS = S * S, S3 = S * 3;
+    long[] cnt = s.cnt, sR = s.sR, sG = s.sG, sB = s.sB, Gi = s.Gi, Ri = s.Ri;
+
+    double pe = pixTT;
+    for (int k = 0; k < S; k++) {
+      if (cnt[k] > 0) {
+        double r = sR[k], gg = sG[k], b = sB[k];
+        pe -= (r * r + gg * gg + b * b) / cnt[k];
+      }
+    }
+    lastPixErr = Math.max(pe, 0);
+
+    for (int i = 0; i < SS; i++) {
+      double v = 0;
+      for (int m = 0; m < nClasses; m++) v += Gi[m * SS + i] * classInvN[m];
+      G[i] = v;
+    }
+    // Tiny ridge so unused states solve to 0
+    for (int k = 0; k < S; k++) G[k * S + k] += 1e-3;
+
+    for (int i = 0; i < S3; i++) {
+      double v = 0;
+      for (int m = 0; m < nClasses; m++) v += Ri[m * S3 + i] * classInvN[m];
+      Rm[i] = v;
     }
 
     solvePalette(S);
 
     double be = blockTT;
-    for (int i = 0; i < S * 3; i++) be -= Rm[i] * X[i];
+    for (int i = 0; i < S3; i++) be -= Rm[i] * X[i];
     lastBlockErr = Math.max(be, 0);
 
     return lastBlockErr + pixWeight * lastPixErr;
@@ -488,12 +686,15 @@ class Evaluator {
   }
 }
 
-// One independent hill climber with its own random generator
+// One independent hill climber with its own random generator.
+//
+// A candidate is made by mutating the current rule / starting row in place
+// (logged), then updating the grid in place (logged) and the statistics.
+// If the candidate is rejected, both logs are undone.
 class Climber extends Evaluator {
 
-  int[] rule, start;           // current point
+  int[] rule, start;           // current point (changed in place while testing)
   double err;
-  int[] candRule, candStart;   // candidate being tested
   int[] bestRule, bestStart;   // this climber's best
   double bestErr;
   double temp = T0;
@@ -504,7 +705,40 @@ class Climber extends Evaluator {
   int improvements = 0;
   int kicks = 0;
 
-  java.util.Random rng = new java.util.Random();
+  java.util.SplittableRandom rng = new java.util.SplittableRandom();
+
+  // Undo logs of the candidate being tested
+  int[] ruleLogIdx = new int[RULE_LOG], ruleLogOld = new int[RULE_LOG];
+  int ruleLogN = 0;
+  int[] startLogIdx, startLogOld;
+  int startLogN = 0;
+  int[] cellLogPos, cellLogOld; // changed grid cells, in row order
+  int cellLogN = 0;
+  int scoredChanges = 0;
+
+  // When a candidate changes many cells, updating everything in place (and
+  // undoing it) costs more than simulating and scoring from scratch. Past
+  // bulkLimit changes the candidate switches to "bulk": the rest of it is
+  // simulated into gridB and scored into 'spare', and if it is accepted
+  // those replace grid and st. A rejected bulk candidate needs no undo.
+  int[] gridB;
+  Stats spare = new Stats();
+  boolean bulk = false;
+  int bulkLimit;
+  int bulkFirstRow;            // first changed row of a bulk candidate
+
+  // Which rule entries the current grid uses in which rows: bit y of
+  // rowsUsed[idx * rw + y / 64] is set if entry idx computes a cell of row y
+  long[] rowsUsed;
+  int rw;
+  boolean rowIndex;            // false: too many entries, assume every row
+  long[] rowsToRedo;           // rows using a mutated entry (this candidate)
+
+  // Columns changed in the previous row / this row, deduplicated by stamp
+  int[] prevCols, nextCols, stamp;
+  int stampGen = 0;
+
+  Evaluator checker;           // VERIFY only
 
   int rnd(int n) {
     return rng.nextInt(n);
@@ -543,50 +777,91 @@ class Climber extends Evaluator {
 
     rule = bestRule.clone();
     start = bestStart.clone();
-    candRule = new int[rule.length];
-    candStart = new int[start.length];
+    resetCurrent();
 
-    err = evaluate(rule, start);
     bestErr = err;
     temp = T0;
     lastImprove = evals;
   }
 
+  // Full evaluation of the current point; (re)builds all buffers and indexes
+  void resetCurrent() {
+
+    err = fullEvaluate(rule, start);
+    bulk = false;
+    bulkLimit = Math.max(16, W * H / 32);
+
+    int cells = simW * simH;
+    if (gridB == null || gridB.length != cells) gridB = new int[cells];
+    if (cellLogPos == null || cellLogPos.length != cells) {
+      cellLogPos = new int[cells];
+      cellLogOld = new int[cells];
+    }
+    if (prevCols == null || prevCols.length != simW) {
+      prevCols = new int[simW];
+      nextCols = new int[simW];
+      stamp = new int[simW];
+      stampGen = 0;
+      startLogIdx = new int[simW];
+      startLogOld = new int[simW];
+    }
+
+    rw = (simH + 63) >>> 6;
+    if (rowsToRedo == null || rowsToRedo.length != rw) rowsToRedo = new long[rw];
+
+    long words = (long) rule.length * rw;
+    rowIndex = words <= ROW_INDEX_MAX_WORDS;
+    if (rowIndex) {
+      if (rowsUsed == null || rowsUsed.length != words) rowsUsed = new long[(int) words];
+      rebuildRowsUsed(1);
+    } else {
+      rowsUsed = null;
+    }
+
+    cellLogN = 0;
+    ruleLogN = 0;
+    startLogN = 0;
+  }
+
+  // Recompute the row-usage index for rows fromRow..simH-1 (row y uses the
+  // entries computed from row y-1, so rows before fromRow are unaffected)
+  void rebuildRowsUsed(int fromRow) {
+
+    if (fromRow >= simH) return;
+
+    int rwl = rw;
+    int w0 = fromRow >>> 6;
+    long keep = (1L << (fromRow & 63)) - 1;  // bits of rows below fromRow in word w0
+
+    for (int base = 0; base < rowsUsed.length; base += rwl) {
+      rowsUsed[base + w0] &= keep;
+      for (int w = w0 + 1; w < rwl; w++) rowsUsed[base + w] = 0;
+    }
+
+    int n = states, s2 = n * n, sw = simW;
+    int[] g = grid;
+
+    for (int y = fromRow; y < simH; y++) {
+
+      int prev = (y - 1) * sw;
+      int w = y >>> 6;
+      long bit = 1L << (y & 63);
+
+      int left = g[prev + sw - 1];
+      int center = g[prev];
+      for (int i = 0; i < sw; i++) {
+        int right = g[prev + (i + 1 < sw ? i + 1 : 0)];
+        rowsUsed[(left * s2 + center * n + right) * rwl + w] |= bit;
+        left = center;
+        center = right;
+      }
+    }
+  }
+
   void runUntil(long deadline) {
 
     do {
-      for (int rep = 0; rep < 20; rep++) {
-
-        System.arraycopy(rule, 0, candRule, 0, rule.length);
-        System.arraycopy(start, 0, candStart, 0, start.length);
-        mutate(candRule, candStart);
-
-        double e = evaluate(candRule, candStart);
-        evals++;
-
-        boolean accept = e <= err;
-        if (!accept && anneal && temp > 1e-6) {
-          double delta = (e - err) / (W * H * 3.0); // per-channel MSE units
-          accept = rng.nextDouble() < Math.exp(-delta / temp);
-        }
-        if (anneal) temp = Math.max(temp * T_DECAY, 1e-4);
-
-        if (accept) {
-          // Swap candidate into current (the old current becomes scratch)
-          int[] t = rule; rule = candRule; candRule = t;
-          t = start; start = candStart; candStart = t;
-          err = e;
-          accepted++;
-
-          if (e < bestErr) {
-            System.arraycopy(rule, 0, bestRule, 0, rule.length);
-            System.arraycopy(start, 0, bestStart, 0, start.length);
-            bestErr = e;
-            improvements++;
-            lastImprove = evals;
-          }
-        }
-      }
+      for (int rep = 0; rep < 20; rep++) step();
 
       // Stuck for a long time: shake up the current point
       if (!anneal && evals - lastImprove > kickAfter) kick();
@@ -594,43 +869,307 @@ class Climber extends Evaluator {
     } while (System.nanoTime() < deadline);
   }
 
-  void mutate(int[] r, int[] s) {
+  // Test one candidate
+  void step() {
+
+    ruleLogN = 0;
+    startLogN = 0;
+    mutate();
+
+    double e = evaluateDelta();
+    evals++;
+
+    if (VERIFY) verify(e);
+
+    boolean accept = e <= err;
+    if (!accept && anneal && temp > 1e-6) {
+      double delta = (e - err) / (W * H * 3.0); // per-channel MSE units
+      accept = rng.nextDouble() < Math.exp(-delta / temp);
+    }
+    if (anneal) temp = Math.max(temp * T_DECAY, 1e-4);
+
+    if (accept) {
+      if (bulk) {
+        // The candidate lives in gridB / spare: make it current
+        int[] tg = grid;
+        grid = gridB;
+        gridB = tg;
+        Stats ts = st;
+        st = spare;
+        spare = ts;
+        bulk = false;
+        if (rowIndex) rebuildRowsUsed(bulkFirstRow + 1);
+      } else if (cellLogN > 0 && rowIndex) {
+        // The grid changed: rows after the first changed row may now use
+        // other rule entries
+        rebuildRowsUsed(cellLogPos[0] / simW + 1);
+      }
+
+      err = e;
+      accepted++;
+
+      if (e < bestErr) {
+        System.arraycopy(rule, 0, bestRule, 0, rule.length);
+        System.arraycopy(start, 0, bestStart, 0, start.length);
+        bestErr = e;
+        improvements++;
+        lastImprove = evals;
+      }
+    } else {
+      undoCandidate();
+    }
+  }
+
+  // Update the grid and statistics in place for the mutated rule / start
+  // row, recomputing only cells that can differ. Returns the new score.
+  double evaluateDelta() {
+
+    cellLogN = 0;
+    scoredChanges = 0;
+    bulk = false;
+
+    int n = states, s2 = n * n, sw = simW;
+    int[] g = grid;
+    int[] r = rule;
+
+    // Rows that use a rule entry that really changed (an entry may have
+    // been hit twice, possibly back to its old value)
+    java.util.Arrays.fill(rowsToRedo, 0);
+    boolean anyRule = false;
+    for (int a = 0; a < ruleLogN; a++) {
+      int idx = ruleLogIdx[a];
+      boolean first = true;
+      for (int b = 0; b < a; b++) {
+        if (ruleLogIdx[b] == idx) {
+          first = false;
+          break;
+        }
+      }
+      if (!first || r[idx] == ruleLogOld[a]) continue;
+      anyRule = true;
+      if (rowIndex) {
+        int base = idx * rw;
+        for (int w = 0; w < rw; w++) rowsToRedo[w] |= rowsUsed[base + w];
+      }
+    }
+    if (anyRule && !rowIndex) java.util.Arrays.fill(rowsToRedo, -1L);
+
+    // Row 0: changed starting cells
+    int prevCount = 0;
+    for (int a = 0; a < startLogN; a++) {
+      int c = startLogIdx[a];
+      if (g[c] != start[c]) {
+        recordChange(c, g[c], start[c]);
+        prevCols[prevCount++] = c;
+      }
+    }
+
+    for (int y = 1; y < simH; y++) {
+
+      boolean redo = ((rowsToRedo[y >>> 6] >>> (y & 63)) & 1L) != 0;
+
+      if (!redo && prevCount == 0) {
+        // This row is unchanged; jump to the next row that uses a
+        // mutated entry (or stop: the rest of the grid is unchanged)
+        int ny = nextRowToRedo(y + 1);
+        if (ny < 0) break;
+        y = ny - 1;
+        continue;
+      }
+
+      int prev = (y - 1) * sw;
+      int cur = y * sw;
+      int nextCount = 0;
+
+      if (redo) {
+        // A mutated entry is used somewhere in this row: whole row
+        int left = g[prev + sw - 1];
+        int center = g[prev];
+        for (int i = 0; i < sw; i++) {
+          int right = g[prev + (i + 1 < sw ? i + 1 : 0)];
+          int nv = r[left * s2 + center * n + right];
+          int q = cur + i;
+          int ov = g[q];
+          if (nv != ov) {
+            recordChange(q, ov, nv);
+            nextCols[nextCount++] = i;
+          }
+          left = center;
+          center = right;
+        }
+      } else {
+        // Only cells next to a changed cell of the previous row can change
+        if (++stampGen == Integer.MAX_VALUE) {
+          java.util.Arrays.fill(stamp, 0);
+          stampGen = 1;
+        }
+        int sg = stampGen;
+
+        for (int a = 0; a < prevCount; a++) {
+          int c = prevCols[a];
+          for (int d = -1; d <= 1; d++) {
+            int i = c + d;
+            if (i < 0) i += sw;
+            else if (i >= sw) i -= sw;
+            if (stamp[i] == sg) continue;
+            stamp[i] = sg;
+
+            int left = g[prev + (i > 0 ? i - 1 : sw - 1)];
+            int center = g[prev + i];
+            int right = g[prev + (i + 1 < sw ? i + 1 : 0)];
+            int nv = r[left * s2 + center * n + right];
+            int q = cur + i;
+            int ov = g[q];
+            if (nv != ov) {
+              recordChange(q, ov, nv);
+              nextCols[nextCount++] = i;
+            }
+          }
+        }
+      }
+
+      int[] t = prevCols;
+      prevCols = nextCols;
+      nextCols = t;
+      prevCount = nextCount;
+
+      // Changing a lot: finish this candidate from scratch instead
+      if (scoredChanges > bulkLimit || cellLogN > 4 * bulkLimit) return goBulk(y);
+    }
+
+    // Scored area unchanged: same statistics, same score
+    if (scoredChanges == 0) return err;
+
+    // Few changes: update the statistics cell by cell
+    for (int i = 0; i < cellLogN; i++) {
+      int q = cellLogPos[i];
+      st.applyChange(q, cellLogOld[i], grid[q]);
+    }
+    return errorFromStats(st);
+  }
+
+  // First row >= from that uses a mutated entry, or -1
+  int nextRowToRedo(int from) {
+
+    if (from >= simH) return -1;
+
+    int w = from >>> 6;
+    long word = rowsToRedo[w] & (-1L << (from & 63));
+
+    while (true) {
+      if (word != 0) {
+        int y = (w << 6) + Long.numberOfTrailingZeros(word);
+        return y < simH ? y : -1;
+      }
+      if (++w >= rw) return -1;
+      word = rowsToRedo[w];
+    }
+  }
+
+  void recordChange(int q, int ov, int nv) {
+
+    cellLogPos[cellLogN] = q;
+    cellLogOld[cellLogN] = ov;
+    cellLogN++;
+    grid[q] = nv;
+    if (scoreIndex[q] >= 0) scoredChanges++;
+    // (the statistics are updated at the end, unless this goes bulk)
+  }
+
+  // Rows 0..y of grid hold the candidate (changed in place). Copy them to
+  // gridB, put grid back as it was (st is still untouched), then simulate
+  // the remaining rows into gridB and score it into spare.
+  double goBulk(int y) {
+
+    int sw = simW;
+    bulkFirstRow = cellLogPos[0] / sw;
+
+    System.arraycopy(grid, 0, gridB, 0, (y + 1) * sw);
+    for (int i = cellLogN - 1; i >= 0; i--) grid[cellLogPos[i]] = cellLogOld[i];
+    cellLogN = 0;
+
+    simulateRows(gridB, rule, y + 1);
+    spare.rebuild(gridB);
+    bulk = true;
+    return errorFromStats(spare);
+  }
+
+  // Put grid, statistics, rule and start row back as before the candidate
+  void undoCandidate() {
+
+    // A bulk candidate left grid and st untouched. Otherwise undo the
+    // logged cells; for overhang cells applyChange does nothing, so this is
+    // also right when the statistics were never updated.
+    if (!bulk) {
+      for (int i = cellLogN - 1; i >= 0; i--) {
+        int q = cellLogPos[i];
+        int ov = cellLogOld[i];
+        int cv = grid[q];
+        grid[q] = ov;
+        st.applyChange(q, cv, ov);
+      }
+    }
+    cellLogN = 0;
+    bulk = false;
+
+    for (int i = startLogN - 1; i >= 0; i--) start[startLogIdx[i]] = startLogOld[i];
+    for (int i = ruleLogN - 1; i >= 0; i--) rule[ruleLogIdx[i]] = ruleLogOld[i];
+    startLogN = 0;
+    ruleLogN = 0;
+  }
+
+  // Mutate the current rule or starting row in place (logged for undo)
+  void mutate() {
 
     // With a fixed single-cell start, only the rule changes
-    if (singleSeed || rng.nextFloat() < pRule) {
+    if (singleSeed || rng.nextDouble() < pRule) {
 
       // Change 1 (usually) to 3 rule entries to a different state.
       // When stuck (boost > 0), sometimes change many more at once:
       // chance 15% per level (max 60%), 4 to 3 + 4*boost entries.
       int b = boost;
       int k;
-      if (b > 0 && rng.nextFloat() < Math.min(0.6, 0.15 * b)) {
+      if (b > 0 && rng.nextDouble() < Math.min(0.6, 0.15 * b)) {
         k = 4 + rnd(4 * b);
       } else {
-        k = rng.nextFloat() < 0.7 ? 1 : 2 + rnd(2);
+        k = rng.nextDouble() < 0.7 ? 1 : 2 + rnd(2);
       }
-      k = Math.min(k, r.length);
+      k = Math.min(k, rule.length);
       for (int j = 0; j < k; j++) {
-        int idx = rnd(r.length);
-        r[idx] = otherState(r[idx]);
+        int idx = rnd(rule.length);
+        setRule(idx, otherState(rule[idx]));
       }
 
     } else {
 
-      if (rng.nextFloat() < 0.7) {
+      if (rng.nextDouble() < 0.7) {
         // One cell
         int i = rnd(simW);
-        s[i] = otherState(s[i]);
+        setStart(i, otherState(start[i]));
       } else {
         // A short run of cells set to one state
         int len = Math.min(simW, 2 + rnd(7 + 8 * boost));
         int i0 = rnd(simW);
         int v = rnd(states);
         for (int j = 0; j < len; j++) {
-          s[(i0 + j) % simW] = v;
+          setStart((i0 + j) % simW, v);
         }
       }
     }
+  }
+
+  void setRule(int idx, int v) {
+    ruleLogIdx[ruleLogN] = idx;
+    ruleLogOld[ruleLogN] = rule[idx];
+    ruleLogN++;
+    rule[idx] = v;
+  }
+
+  void setStart(int i, int v) {
+    startLogIdx[startLogN] = i;
+    startLogOld[startLogN] = start[i];
+    startLogN++;
+    start[i] = v;
   }
 
   // A random state different from v
@@ -646,12 +1185,27 @@ class Climber extends Evaluator {
     System.arraycopy(bestStart, 0, start, 0, bestStart.length);
 
     int n = 4 + rnd(8 + 4 * boost);
-    for (int i = 0; i < n; i++) mutate(rule, start);
+    for (int i = 0; i < n; i++) {
+      ruleLogN = 0;
+      startLogN = 0;
+      mutate();
+    }
 
-    err = evaluate(rule, start);
+    resetCurrent();
     temp = T0;
     lastImprove = evals;
     kicks++;
+  }
+
+  // Debug: compare the fast evaluation with a full one
+  void verify(double e) {
+
+    if (checker == null) checker = new Evaluator();
+    double f = checker.fullEvaluate(rule, start);
+    boolean gridOk = java.util.Arrays.equals(checker.grid, bulk ? gridB : grid);
+    if (!gridOk || Math.abs(f - e) > 1e-6 * Math.max(1, Math.abs(f))) {
+      println("VERIFY MISMATCH  grid ok: " + gridOk + "  fast: " + e + "  full: " + f);
+    }
   }
 }
 
@@ -725,6 +1279,7 @@ void prepareTarget() {
   tr = new int[n];
   tg = new int[n];
   tb = new int[n];
+  tPack = new long[n];
   pixTT = 0;
 
   for (int p = 0; p < n; p++) {
@@ -732,6 +1287,7 @@ void prepareTarget() {
     tr[p] = (c >> 16) & 0xFF;
     tg[p] = (c >> 8) & 0xFF;
     tb[p] = c & 0xFF;
+    tPack[p] = 1L | ((long) tr[p] << 16) | ((long) tg[p] << 32) | ((long) tb[p] << 48);
     pixTT += (double) tr[p] * tr[p] + (double) tg[p] * tg[p] + (double) tb[p] * tb[p];
   }
 
@@ -746,6 +1302,14 @@ void updateSimSize() {
   padTop = TOP_PADS[topIndex];
   simW = W + 2 * padSide;
   simH = padTop + H;
+
+  scoreIndex = new int[simW * simH];
+  java.util.Arrays.fill(scoreIndex, -1);
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      scoreIndex[(padTop + y) * simW + padSide + x] = y * W + x;
+    }
+  }
 
   for (int i = 0; i < views.length; i++) views[i] = createImage(simW, simH, RGB);
 }
@@ -811,9 +1375,7 @@ void prepareBlocks() {
 
   blockOf = new int[W * H];
   bN = new int[nBlocks];
-  bTr = new double[nBlocks];
-  bTg = new double[nBlocks];
-  bTb = new double[nBlocks];
+  bTs = new long[nBlocks * 3];
 
   for (int y = 0; y < H; y++) {
     for (int x = 0; x < W; x++) {
@@ -821,19 +1383,36 @@ void prepareBlocks() {
       int b = (y / blur) * bw + (x / blur);
       blockOf[p] = b;
       bN[b]++;
-      bTr[b] += tr[p];
-      bTg[b] += tg[p];
-      bTb[b] += tb[p];
+      bTs[b * 3] += tr[p];
+      bTs[b * 3 + 1] += tg[p];
+      bTs[b * 3 + 2] += tb[p];
     }
   }
 
+  // n * |mean|^2 = |sum|^2 / n
   blockTT = 0;
   for (int b = 0; b < nBlocks; b++) {
-    bTr[b] /= bN[b];
-    bTg[b] /= bN[b];
-    bTb[b] /= bN[b];
-    blockTT += bN[b] * (bTr[b] * bTr[b] + bTg[b] * bTg[b] + bTb[b] * bTb[b]);
+    double r = bTs[b * 3], g = bTs[b * 3 + 1], bl = bTs[b * 3 + 2];
+    blockTT += (r * r + g * g + bl * bl) / bN[b];
   }
+
+  // Group blocks by pixel count
+  int[] classOfN = new int[blur * blur + 1];
+  java.util.Arrays.fill(classOfN, -1);
+  int[] nOfClass = new int[4];
+  nClasses = 0;
+  blockClass = new int[nBlocks];
+  for (int b = 0; b < nBlocks; b++) {
+    int n = bN[b];
+    if (classOfN[n] < 0) {
+      classOfN[n] = nClasses;
+      nOfClass[nClasses] = n;
+      nClasses++;
+    }
+    blockClass[b] = classOfN[n];
+  }
+  classInvN = new double[nClasses];
+  for (int m = 0; m < nClasses; m++) classInvN[m] = 1.0 / nOfClass[m];
 }
 
 // New target size or image: random rules and start rows everywhere
@@ -928,7 +1507,7 @@ void updatePalette() {
 void renderBest() {
 
   // Re-score the best: fills the viewer's grid, block counts and palette X
-  viewer.evaluate(bestRule, bestStart);
+  viewer.fullEvaluate(bestRule, bestStart);
   bestPixErr = viewer.lastPixErr;
   bestBlockErr = viewer.lastBlockErr;
 
@@ -946,7 +1525,7 @@ void renderBest() {
   for (int b = 0; b < nBlocks; b++) {
     double r = 0, gg = 0, bl = 0;
     for (int k = 0; k < S; k++) {
-      double f = viewer.bCnt[b * S + k] / (double) bN[b];
+      double f = viewer.st.bCnt[b * S + k] / (double) bN[b];
       r += f * X[k * 3];
       gg += f * X[k * 3 + 1];
       bl += f * X[k * 3 + 2];
@@ -1057,6 +1636,7 @@ void drawInfo() {
   int y = TOP_Y + BOX + 40;
   int lh = 20;
 
+  // (read while the climbers run; values may be a moment old)
   long accepted = 0, kicks = 0;
   for (Climber c : climbers) {
     accepted += c.accepted;
@@ -1197,6 +1777,9 @@ void imageSelected(File selection) {
 }
 
 void keyPressed() {
+
+  // Settings must not change while the climbers run
+  waitForSearch();
 
   if (key == 'o' || key == 'O') {
     selectInput("Pick a target image", "imageSelected");
